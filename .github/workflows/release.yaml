@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: read
+
+env:
+  ARTIFACT_NAME: he-passkey
+
+jobs:
+  release:
+    name: Package and release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - id: checkout
+        name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: version
+        name: Check version and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          version="$(jq -r '.version' manifest.json)"
+
+          if [ "$TAG" != "$version" ]; then
+            echo "::error::The tag is ${TAG}, but manifest.json says ${version}."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD "origin/${DEFAULT_BRANCH}"; then
+            echo "::error::The tagged commit is not part of '${DEFAULT_BRANCH}'. Releases are only built from there."
+            exit 1
+          fi
+          if gh release view "$version" > /dev/null 2>&1; then
+            echo "::error::Version ${version} has been released already. Raise the version first."
+            exit 1
+          fi
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - id: package
+        name: Package extension
+        run: |
+          set -euo pipefail
+
+          # Only what Chrome loads at runtime; manifest.json sits at the archive root.
+          mkdir -p staging release-assets
+          cp manifest.json content.js staging/
+
+          # Icon list is read from the manifest so it cannot drift out of sync.
+          for ICON in $(jq -r '.icons[]' manifest.json); do
+            test -f "$ICON" || { echo "::error::manifest.json references a missing icon: ${ICON}"; exit 1; }
+            cp --parents "$ICON" staging/
+          done
+
+          (cd staging && zip -qXr "${GITHUB_WORKSPACE}/release-assets/${ARTIFACT_NAME}.zip" .)
+          unzip -l "release-assets/${ARTIFACT_NAME}.zip"
+
+      - id: attest
+        name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: release-assets/*.zip
+
+      - id: release
+        name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+
+          ZIP="release-assets/${ARTIFACT_NAME}.zip"
+          REPO_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+
+          PREVIOUS="$(git describe --tags --abbrev=0 "${VERSION}^" 2> /dev/null || true)"
+          if [ -z "$PREVIOUS" ]; then
+            CHANGELOG_URL="${REPO_URL}/commits/${VERSION}"
+          else
+            CHANGELOG_URL="${REPO_URL}/compare/${PREVIOUS}...${VERSION}"
+          fi
+
+          cat > release-notes.md <<EOF2
+          **Full Changelog**: ${CHANGELOG_URL}
+
+          ## Installation:
+
+          1. Download \`${ARTIFACT_NAME}.zip\` and extract it.
+          2. Open \`chrome://extensions/\` and enable **Developer mode**.
+          3. Click **Load unpacked** and select the extracted folder.
+
+          ## Checksums:
+
+          - MD5: $(md5sum "$ZIP" | cut -d ' ' -f 1)
+          - SHA1: $(sha1sum "$ZIP" | cut -d ' ' -f 1)
+          - SHA256: $(sha256sum "$ZIP" | cut -d ' ' -f 1)
+          EOF2
+
+          gh release create "$VERSION" "$ZIP" \
+            --verify-tag \
+            --title "${REPO_NAME} - Release ${VERSION}" \
+            --notes-file release-notes.md
